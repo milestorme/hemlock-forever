@@ -57,7 +57,7 @@ function Hemlock:ShortfallSummary()
 	local lines = {}
 	for name, wanted in pairs(self.db.profile.poisonRequirements or {}) do
 		if (wanted or 0) > 0 and not self.db.profile.dontUse[name] then
-			local short = wanted - self:GetPoisonsInInventory(name)
+			local short = wanted - self:GetPoisonsInInventory(name, true)
 			if short > 0 then tinsert(lines, short .. "x " .. name) end
 		end
 	end

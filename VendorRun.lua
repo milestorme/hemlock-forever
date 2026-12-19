@@ -5,7 +5,7 @@ if (select(2, UnitClass("player"))) ~= "ROGUE" then return end
 -- whether to make it. The shape of the feature comes from two facts about the client:
 --
 --  * Purchases do not land in your bags when BuyMerchantItem returns; they arrive later on
---    BAG_UPDATE. Hemlock already tracks that with buyTable.OnQueue and re-enables its
+--    BAG_UPDATE. Each run tracks its own deliveries and re-enables its
 --    buttons when the queue drains. That drain is the signal to move on to crafting.
 --  * Crafting needs a hardware event and the Poisons window open - see the Crafting
 --    section below, which records what was measured. So the buy half runs by itself and
@@ -44,7 +44,7 @@ end
 -- Lua errors, BugGrabber is deliberately quietened in this install, and there is no way to
 -- copy chat text out of the client anyway. Capped, and reset at the start of each run.
 local TRACE_MAX = 300
-local BUILD = "1.2.3" -- bumped by hand; the TOC version can be served stale from launch
+local BUILD = "1.2.4" -- bumped by hand; the TOC version can be served stale from launch
 Hemlock.build = BUILD
 
 -- Diagnostics are gated on this rather than on the TOC version, which can be served from a
@@ -59,7 +59,13 @@ function Hemlock:VRLog(fmt, ...)
 	if not t then t = {} ; self.db.profile.vrTrace = t end
 	local ok, line = pcall(string.format, fmt, ...)
 	tinsert(t, ("%8.1f  %s"):format(GetTime() % 100000, ok and line or tostring(fmt)))
-	while #t > TRACE_MAX do tremove(t, 1) end
+	if #t > TRACE_MAX then
+		-- Drop a block at a time to avoid shifting 300 strings on every poll.
+		local keep = TRACE_MAX - 32
+		local n = #t
+		for i = 1, keep do t[i] = t[n - keep + i] end
+		for i = keep + 1, n do t[i] = nil end
+	end
 end
 
 function Hemlock:VRTraceReset(why)
@@ -97,23 +103,24 @@ end
 -- why, if it could not: "closed" (window shut - expected at a vendor), "notlearned" (no
 -- rank of it is known on this character) or "unreadable" (known, but the recipe came back
 -- without reagents). Telling those apart matters: only one of them is a problem.
-function Hemlock:ReadRecipeLive(poisonName)
+function Hemlock:ReadRecipeLive(poisonName, recipeID)
 	if not (self.db and self.db.profile) then return nil, "closed" end
 	if not PoisonsWindowReady() then return nil, "closed" end
-	local _, recipeID = self:GetMaxPoisonRank(poisonName)
-	if not recipeID then return nil, "notlearned" end
+	if not recipeID then
+		local entry = self:RankIndex()[poisonName]
+		if entry then recipeID = entry.id; self:RememberRank(poisonName, entry.name, entry.id) end
+	end
+	if not recipeID then
+		if self:GetCachedRank(poisonName) or not next(self:RankIndex()) then return nil, "unreadable" end
+		return nil, "notlearned"
+	end
 	local ok, schematic = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeID, false)
 	if not ok or type(schematic) ~= "table" then return nil, "unreadable" end
 	local reagents = {}
 	for _, slot in ipairs(schematic.reagentSlotSchematics or {}) do
 		local reagent = slot.reagents and slot.reagents[1]
-		if reagent and reagent.itemID then
-			tinsert(reagents, {
-				id = reagent.itemID,
-				name = ItemName(reagent.itemID),
-				count = slot.quantityRequired or 1,
-			})
-		end
+		if not reagent or not reagent.itemID or not slot.quantityRequired or slot.quantityRequired <= 0 then return nil, "unreadable" end
+		tinsert(reagents, {id = reagent.itemID, name = ItemName(reagent.itemID), count = slot.quantityRequired})
 	end
 	if #reagents == 0 then return nil, "unreadable" end
 	local recipe = {
@@ -126,20 +133,18 @@ function Hemlock:ReadRecipeLive(poisonName)
 	return recipe, "ok"
 end
 
--- Kept for the hook in RefreshRankCache, which runs whenever the Poisons window opens.
-function Hemlock:RememberRecipe(poisonName)
-	self:ReadRecipeLive(poisonName)
-end
-
 function Hemlock:GetCachedRecipe(poisonName)
 	local cache = self.db and self.db.profile and self.db.profile.recipeCache
-	return cache and cache[poisonName]
+	local recipe = cache and cache[poisonName]
+	local _, id = self:GetCachedRank(poisonName)
+	if recipe and (not id or recipe.id == id) then return recipe end
 end
 
 -- Prefer a live read, which also keeps a run honest when you have trained a higher rank
 -- since the cache was filled, and fall back to what we remembered.
 function Hemlock:RefreshRecipe(poisonName)
-	return self:ReadRecipeLive(poisonName) or self:GetCachedRecipe(poisonName)
+	if PoisonsWindowReady() then return self:ReadRecipeLive(poisonName) end
+	return self:GetCachedRecipe(poisonName)
 end
 
 --[[*** Planning ***]]--
@@ -147,27 +152,20 @@ end
 -- Every poison that is short of its threshold, and the reagents that implies in total.
 -- Reagent needs are summed across poisons, so two poisons wanting the same vials ask for
 -- the sum rather than each ignoring the other.
-function Hemlock:BuildVendorPlan()
+function Hemlock:BuildVendorPlan(autoOnly)
 	local plan, need, unknown, notLearned = {}, {}, {}, {}
 	self:VRLog("BuildVendorPlan: windowready=%s ignorelowerranks=%s",
 		tostring(PoisonsWindowReady()), tostring(self.db.profile.options.ignoreLowerRankPoisons))
 	for poisonName, wanted in pairs(self.db.profile.poisonRequirements or {}) do
-		if (wanted or 0) > 0 and not self.db.profile.dontUse[poisonName] then
+		if not autoOnly and (wanted or 0) > 0 and not self.db.profile.dontUse[poisonName] then
 			local have = self:GetPoisonsInInventory(poisonName)
-			-- Spell out how "have" was arrived at. The live rank, the remembered rank and
-			-- the count-every-rank fallback give different answers, and until now which one
-			-- ran was invisible.
-			local liveRank = self:GetMaxPoisonRank(poisonName)
-			local cachedRank = self:GetCachedRank(poisonName)
-			self:VRLog("  %s: wanted=%s have=%s short=%s rank=%s cachedrank=%s countof_rank=%s",
-				tostring(poisonName), tostring(wanted), tostring(have), tostring(wanted - have),
-				tostring(liveRank), tostring(cachedRank),
-				tostring(liveRank and GetItemCount(liveRank) or "n/a"))
-			if wanted - have > 0 then
+			if self.db.profile.options.ignoreLowerRankPoisons and not self:GetCachedRank(poisonName) and not PoisonsWindowReady() then
+				tinsert(unknown, poisonName)
+			elseif wanted - have > 0 then
 				-- A live read when the window happens to be open, otherwise what we last
 				-- remembered - which is the normal case, standing at a vendor.
 				local recipe, status = self:ReadRecipeLive(poisonName)
-				recipe = recipe or self:GetCachedRecipe(poisonName)
+				if status == "closed" then recipe = self:GetCachedRecipe(poisonName) end
 				if recipe then
 					local toMake = math.ceil((wanted - have) / recipe.makes)
 					tinsert(plan, { name = poisonName, recipe = recipe, wanted = wanted, have = have })
@@ -192,8 +190,7 @@ function Hemlock:BuildVendorPlan()
 	for _, itemID in ipairs(self.reagentIDs or {}) do
 		local itemName = ItemName(itemID)
 		local wanted = (itemName and (self.db.profile.reagentRequirements or {})[itemName]) or 0
-		if wanted > 0 and not self.db.profile.dontUse[itemName]
-		   and not self.db.profile.autoBuy[itemName] then
+		if wanted > 0 and (self.db.profile.autoBuy[itemName] or (not autoOnly and not self.db.profile.dontUse[itemName])) then
 			local have = GetItemCount(itemID)
 			self:VRLog("  reagent %s: wanted=%s have=%s short=%s", tostring(itemName),
 				tostring(wanted), tostring(have), tostring(wanted - have))
@@ -217,15 +214,17 @@ function Hemlock:BuildShoppingList(need)
 		if short > 0 then
 			local name, index, unitPrice = ItemName(itemID), nil, 0
 			for i = 1, GetMerchantNumItems() do
-				if GetMerchantItemID(i) == itemID then
+				local id = GetMerchantItemID(i)
+				if not id or id == 0 then id = tonumber((GetMerchantItemLink(i) or ""):match("item:(%d+)")) end
+				if id == itemID then
 					local _, _, price, qty = GetMerchantItemInfo(i)
-					index, unitPrice = i, (price or 0) / math.max(qty or 1, 1)
+					if price then index, unitPrice = i, price / math.max(qty or 1, 1) end
 					break
 				end
 			end
 			if index then
 				total = total + unitPrice * short
-				tinsert(list, { id = itemID, name = name, count = short, cost = unitPrice * short })
+				tinsert(list, { id = itemID, index = index, name = name, target = wantCount, count = short, cost = unitPrice * short })
 			else
 				tinsert(missing, { name = name, count = short })
 			end
@@ -242,9 +241,12 @@ StaticPopupDialogs["HEMLOCK_VENDORRUN"] = {
 	button2 = NO,
 	OnAccept = function()
 		local vr = Hemlock.vendorRun
-		if vr and vr.pending then Hemlock:RunVendorBuy(vr.pending.list, vr.pending.total) end
+		if vr and vr.phase == "planning" and vr.pending then Hemlock:RunVendorBuy(vr.pending.list, vr.pending.total) end
 	end,
-	OnCancel = function() Hemlock.vendorRun = nil end,
+	OnCancel = function()
+		if Hemlock.vendorRun and Hemlock.vendorRun.phase == "planning" then Hemlock.vendorRun = nil end
+	end,
+	OnHide = function() if confirmationCheckBoxFrame then confirmationCheckBoxFrame:Hide() end end,
 	timeout = 0,
 	whileDead = 1,
 	hideOnEscape = 1,
@@ -264,16 +266,9 @@ StaticPopupDialogs["HEMLOCK_STARTCRAFT"] = {
 	button2 = NO,
 	OnAccept = function()
 		local vr = Hemlock.vendorRun
-		if not vr then return end
+		if not vr or not vr.craftAsk then return end
 		vr.craftAsk, vr.craftOK = nil, true
-		-- There is no reason to wait for the whole purchase to arrive. What has to be in the
-		-- bags is the FIRST poison's reagents, and those were often there all along - the
-		-- purchase is topping up the later ones. Measured on a real run: the wait for the
-		-- bags to catch up was 2.3s, and the first poison was fully covered throughout it.
-		local can, want = Hemlock:CraftableNow(vr.plan[1])
-		local goNow = vr.buyDone or (want > 0 and can >= want)
-		Hemlock:VRLog("startcraft: yes gonow=%s buydone=%s first can=%s want=%s",
-			tostring(goNow), tostring(vr.buyDone), tostring(can), tostring(want))
+		local goNow = vr.buyDone or Hemlock:PurchasesReady(vr)
 		if goNow then
 			-- Straight through. PrepareCraft opens the Poisons window from this very click,
 			-- which is the only place that works, so nothing is deferred and nothing waits.
@@ -287,7 +282,7 @@ StaticPopupDialogs["HEMLOCK_STARTCRAFT"] = {
 	end,
 	OnCancel = function()
 		local vr = Hemlock.vendorRun
-		if not vr then return end
+		if not vr or not vr.craftAsk then return end
 		Hemlock:VRLog("craft declined at the counter")
 		vr.craftAsk = nil
 		vr.mode = "buy" -- keep the reagents, make nothing
@@ -301,30 +296,25 @@ StaticPopupDialogs["HEMLOCK_STARTCRAFT"] = {
 
 -- manual: triggered by /hemlock run rather than by walking up to a vendor, in which case
 -- "off" is treated as "make" - you asked for it explicitly.
-function Hemlock:StartVendorRun(manual)
-	local mode = self.db.profile.options.vendorRun or "off"
+function Hemlock:StartVendorRun(manual, autoOnly)
+	local mode = autoOnly and "buy" or self.db.profile.options.vendorRun or "off"
 	if mode == "off" then
 		if not manual then return end
 		mode = "make"
 	end
 	if self.vendorRun then
-		-- A run still waiting for the Poisons window should give way to this fresh visit
-		-- rather than blocking every later run.
-		local p = self.vendorRun.phase
-		if p == "opening" or p == "needwindow" or p == "asking" or self.vendorRun.craftAsk then
-			StaticPopup_Hide("HEMLOCK_STARTCRAFT")
-			self:ReportVendorRun()
-		else
-			return -- genuinely mid-run
-		end
+		if manual then self:Print(self:L("vr_inprogress")) end
+		return
 	end
+	self.manualRequest = nil
+	if self.visit then self.visit.started = true end
 	if not MerchantFrame:IsVisible() then
 		if manual then self:Print(self:L("vr_novendor")) end
 		return
 	end
 
 	self:VRTraceReset("vendor run start manual=" .. tostring(manual) .. " mode=" .. tostring(mode))
-	local plan, need, unknown, notLearned, reagents = self:BuildVendorPlan()
+	local plan, need, unknown, notLearned, reagents = self:BuildVendorPlan(autoOnly)
 	self:VRLog("plan=%d unknown=%d notlearned=%d reagents=%d", #plan, #unknown, #notLearned, #reagents)
 	-- Deliberately no attempt to open the Poisons window here. Nothing in the buy half needs
 	-- it, and opening it at the counter may well evict MerchantFrame - so plan from what is
@@ -332,7 +322,7 @@ function Hemlock:StartVendorRun(manual)
 	-- Said quietly: not knowing a recipe is a standing fact about the character, not a
 	-- fault in the run.
 	for _, name in ipairs(notLearned) do
-		self:PrintMessage(self:L("poison_not_learned", name))
+		self:Print(self:L("poison_not_learned", name))
 	end
 	if #unknown > 0 then
 		-- Two different complaints, and printing both made the run contradict itself. With
@@ -350,6 +340,7 @@ function Hemlock:StartVendorRun(manual)
 	local list, missing, total = self:BuildShoppingList(need)
 	self:VRLog("shoppinglist=%d missing=%d total=%s money=%s", #list, #missing, tostring(total), tostring(GetMoney()))
 	if #plan == 0 and #list == 0 and #missing == 0 then
+		if #unknown > 0 or #notLearned > 0 then return end
 		-- Say so out loud on a manual run; a quiet note is enough at every vendor.
 		if manual then self:Print(self:L("vr_nothing")) else self:PrintMessage(self:L("vr_nothing")) end
 		return
@@ -369,6 +360,21 @@ function Hemlock:StartVendorRun(manual)
 	self.vendorRun = { phase = "planning", mode = mode, plan = plan, missing = missing,
 	                   spent = 0, made = {}, manual = manual }
 
+	self:QuoteOrder(list, total)
+end
+
+-- Manual buttons use the same receipt and timeout handling as automatic orders.
+function Hemlock:OrderItems(need, poison, frame)
+	if self.vendorRun then self:Print(self:L("vr_inprogress")); return end
+	if not MerchantFrame:IsVisible() then self:Print(self:L("vr_novendor")); return end
+	local list, missing, total = self:BuildShoppingList(need)
+	self.manualRequest = nil
+	self.vendorRun = {phase = "planning", mode = "buy", plan = {}, missing = missing,
+		spent = 0, made = {}, manual = true, poison = poison, button = frame}
+	self:QuoteOrder(list, total)
+end
+
+function Hemlock:QuoteOrder(list, total)
 	if #list == 0 then
 		self:FinishVendorBuy() -- nothing to buy; everything is already in the bags
 		return
@@ -382,13 +388,16 @@ function Hemlock:StartVendorRun(manual)
 	-- Spending is silent under the cap and asks above it, so a threshold set wrong months
 	-- ago cannot quietly empty your bags.
 	local cap = self.db.profile.options.vendorRunGoldCap or 0
-	if cap > 0 and total > cap then
+	local confirm = self.vendorRun.poison and self.db.profile.options.buyConfirmation
+	if confirm or (cap > 0 and total > cap) then
 		local lines = {}
 		for _, entry in ipairs(list) do tinsert(lines, entry.count .. "x " .. entry.name) end
 		self.vendorRun.pending = { list = list, total = total }
-		StaticPopup_Show("HEMLOCK_VENDORRUN",
-			self:L("vr_confirm", "\n" .. table.concat(lines, "\n")
+		local popup = StaticPopup_Show("HEMLOCK_VENDORRUN",
+			self:L(confirm and "manual_confirm" or "vr_confirm", "\n" .. table.concat(lines, "\n")
 				.. "\n\n" .. self:L("vr_total") .. ": " .. Copper(total)))
+		if not popup then self.vendorRun = nil; return end
+		if confirm then self:ShowBuyCheckbox(popup) end
 	else
 		self:RunVendorBuy(list, total)
 	end
@@ -396,72 +405,95 @@ end
 
 function Hemlock:RunVendorBuy(list, total)
 	local vr = self.vendorRun
-	if not vr then return end
-	vr.pending = nil
-	vr.phase = "buying"
-
-	-- Snapshot before buying: the drain detection in BAG_UPDATE works off the difference
-	-- between this and what the bags hold later.
-	for _, entry in ipairs(list) do
-		self.buyTable.InitialInventory[entry.name] = GetItemCount(entry.id)
+	if not vr or vr.phase ~= "planning" then return end
+	if not MerchantFrame:IsVisible() then self.vendorRun = nil; return end
+	-- A delivery, price or stock change during confirmation invalidates the quote.
+	local need = {}
+	for _, e in ipairs(list) do need[e.id] = e.target end
+	local current, missing, cost = list, {}, total
+	if vr.pending then current, missing, cost = self:BuildShoppingList(need) end
+	local changed = false
+	if vr.pending then
+		local limits = {}
+		for _, e in ipairs(list) do limits[e.id] = e.count end
+		for _, e in ipairs(current) do if e.count > limits[e.id] then changed = true end end
 	end
-	for _, entry in ipairs(list) do
-		self.buyTable.OnQueue[entry.name] = (self.buyTable.OnQueue[entry.name] or 0) + entry.count
-		if self:BuyVendorItem(entry.name, entry.count) == false then
-			self.buyTable.OnQueue[entry.name] = nil
-			tinsert(vr.missing, { name = entry.name, count = entry.count })
+	if changed or cost > total or cost > GetMoney() or #missing > 0 then
+		self.vendorRun = nil
+		self:Print(self:L("quote_changed"))
+		return
+	end
+	vr.pending, vr.phase, vr.orders = nil, "buying", {}
+	for _, e in ipairs(current) do
+		local stack = select(8, GetItemInfo(e.id))
+		if stack and stack >= 1 then
+			e.before = GetItemCount(e.id)
+			local remaining = e.count
+			while remaining > 0 do
+				local amount = math.min(remaining, stack)
+				local ok, result = pcall(BuyMerchantItem, e.index, amount)
+				if not ok or result == false then break end
+				remaining = remaining - amount
+			end
+			if remaining < e.count then
+				e.unit = e.cost / e.count
+				e.count = e.count - remaining
+				tinsert(vr.orders, e)
+			end
+			if remaining > 0 then tinsert(vr.missing, {name=e.name, count=remaining}) end
 		else
-			vr.spent = vr.spent + (entry.cost or 0)
+			tinsert(vr.missing, {name=e.name, count=e.count})
 		end
 	end
-	self:PrintMessage(self:L("vr_buying", Copper(vr.spent)))
-	vr.drainTimer = self:ScheduleTimer(function() Hemlock:FinishVendorBuy(true) end, DRAIN_TIMEOUT)
-
-	-- Ask now, not when the bags catch up. Note the phase stays "buying": BAG_UPDATE and
-	-- MERCHANT_CLOSED both test for it, and a phase of its own here would have thrown away
-	-- the one moment the drain is detectable.
+	if #vr.orders == 0 then self:FinishVendorBuy(); return end
+	if vr.button then
+		vr.button:Disable()
+		vr.button:GetNormalTexture():SetDesaturated(true)
+	end
+	self:PrintMessage(self:L("vr_buying", Copper(cost)))
+	vr.drainTimer = self:ScheduleTimer(function()
+		if self.vendorRun == vr then self:FinishVendorBuy(true) end
+	end, DRAIN_TIMEOUT)
 	if vr.mode == "make" and #vr.plan > 0 then
-		vr.craftAsk = true
 		pcall(PlaySound, SOUNDKIT and SOUNDKIT.READY_CHECK)
-		StaticPopup_Show("HEMLOCK_STARTCRAFT", self:L("vr_startcraft", #vr.plan))
+		vr.craftAsk = StaticPopup_Show("HEMLOCK_STARTCRAFT", self:L("vr_startcraft", #vr.plan)) ~= nil
+		if not vr.craftAsk then vr.mode = "buy" end
 	end
 end
 
--- Called when the buy queue drains (from BAG_UPDATE), when the vendor closes, or on the
--- timeout above. Crafting does not need the merchant, so a closed vendor is not a reason
--- to stop here.
+function Hemlock:PurchasesReady(vr)
+	for _, e in ipairs(vr.orders or {}) do
+		if GetItemCount(e.id) - e.before < e.count then return false end
+	end
+	return true
+end
+
 function Hemlock:FinishVendorBuy(timedOut)
 	local vr = self.vendorRun
-	if not vr or (vr.phase ~= "buying" and vr.phase ~= "planning") then return end
+	if not vr or (vr.phase ~= "buying" and vr.phase ~= "planning" and vr.phase ~= "awaiting") then return end
+	if not timedOut and not self:PurchasesReady(vr) then return end
 	if vr.drainTimer then self:CancelTimer(vr.drainTimer, true); vr.drainTimer = nil end
-	if timedOut then self:PrintMessage(self:L("vr_slow")) end
-
-	-- Purchases still in flight. Closing the vendor, or opening the Poisons window (which
-	-- can evict MerchantFrame and so fire MERCHANT_CLOSED), must not start a craft with half
-	-- the reagents in the bags. The queue drain or the timeout calls back.
-	local outstanding = 0
-	for _ in pairs(self.buyTable.OnQueue) do outstanding = outstanding + 1 end
-	if outstanding > 0 and not timedOut then
-		-- Crafting with half the reagents would quietly make fewer poisons than asked for,
-		-- so this normally waits. But there is nothing to wait for if the next poison is
-		-- already covered: its casts take seconds each, and every poison is re-measured
-		-- before it is asked about, so the rest of the purchase lands long before its turn.
-		local can, want = self:CraftableNow(vr.plan[(vr.index or 0) + 1])
-		if not (want > 0 and can >= want) then
-			self:VRLog("FinishVendorBuy: %d in flight, next poison can=%s want=%s - waiting",
-				outstanding, tostring(can), tostring(want))
-			vr.drainTimer = self:ScheduleTimer(function() Hemlock:FinishVendorBuy(true) end, DRAIN_TIMEOUT)
-			return
+	for _, e in ipairs(vr.orders or {}) do
+		local received = math.max(0, math.min(e.count, GetItemCount(e.id) - e.before))
+		vr.spent = vr.spent + received * e.unit
+		if received < e.count then
+			tinsert(vr.missing, {name=e.name, count=e.count - received})
 		end
-		self:VRLog("FinishVendorBuy: %d in flight but the next poison is covered - going on", outstanding)
 	end
-
+	vr.orders = nil
+	if vr.button then
+		vr.button:Enable()
+		vr.button:GetNormalTexture():SetDesaturated(false)
+		vr.button = nil
+	end
+	if timedOut and #vr.missing > 0 then self:PrintMessage(self:L("vr_slow")) end
 	if vr.craftAsk then
 		-- The purchase arrived while the player still had the question in front of them.
 		-- Record it and stop here: their answer picks the run back up. Nothing is lost by
 		-- waiting, and the merchant is not needed from here on.
 		self:VRLog("FinishVendorBuy: drained with the question still open")
 		vr.buyDone = true
+		vr.phase = "awaiting"
 		return
 	end
 	if vr.mode ~= "make" or #vr.plan == 0 then
@@ -500,8 +532,8 @@ end
 -- How many of this poison could be made from what the bags hold this instant, and how
 -- many are actually wanted. Used to decide whether a run still owes the FIRST poison
 -- anything, which is all that has to be true before the asking can start.
-function Hemlock:CraftableNow(entry)
-	local recipe = entry and (self:RefreshRecipe(entry.name) or entry.recipe)
+function Hemlock:CraftableNow(entry, recipe)
+	recipe = recipe or (entry and self:RefreshRecipe(entry.name))
 	if not recipe then return 0, 0 end
 	local have = self:GetPoisonsInInventory(entry.name)
 	local want = math.max(math.ceil(((entry.wanted or 0) - have) / recipe.makes), 0)
@@ -527,6 +559,7 @@ StaticPopupDialogs["HEMLOCK_CRAFT"] = {
 	OnAccept = function() Hemlock:DoPendingCraft() end,
 	OnCancel = function()
 		-- Declining one poison skips it; the rest of the run carries on.
+		if not Hemlock.vendorRun or Hemlock.vendorRun.phase ~= "asking" then return end
 		Hemlock:VRLog("craft declined, skipping to the next")
 		Hemlock:AskNextCraft()
 	end,
@@ -542,7 +575,8 @@ StaticPopupDialogs["HEMLOCK_OPENPOISONS"] = {
 	button2 = NO,
 	OnAccept = function()
 		-- A click, so CastSpellByName is available here even where OpenTradeSkill was not.
-		Hemlock:WithPoisonsWindow(function() Hemlock:AskNextCraft() end)
+		local vr = Hemlock.vendorRun
+		if vr and vr.phase == "needwindow" then Hemlock:OpenRunWindow(vr, true) end
 	end,
 	OnCancel = function() Hemlock:ReportVendorRun() end,
 	timeout = 0,
@@ -558,19 +592,24 @@ function Hemlock:PrepareCraft()
 	vr.phase = "opening"
 	vr.index = 0
 	self:VRLogWindow("PrepareCraft")
-	self:WithPoisonsWindow(function() Hemlock:AskNextCraft() end)
-	-- Opened from a click the window is ready in about a tenth of a second; opened from a
-	-- timer it never becomes ready at all, however cheerfully OpenTradeSkill says otherwise.
-	-- So there is no point waiting long before asking the player for a click instead.
-	self:ScheduleTimer(function()
-		local v = Hemlock.vendorRun
-		if v and v.phase == "opening" then
-			Hemlock:VRLogWindow("PrepareCraft: could not open it, asking the player")
-			v.phase = "needwindow"
-			pcall(PlaySound, SOUNDKIT and SOUNDKIT.READY_CHECK)
-			StaticPopup_Show("HEMLOCK_OPENPOISONS", Hemlock:L("vr_openask"))
+	self:OpenRunWindow(vr)
+end
+
+function Hemlock:OpenRunWindow(vr, retry)
+	vr.phase = "opening"
+	vr.windowTimer = self:ScheduleTimer(function()
+		if self.vendorRun ~= vr or vr.phase ~= "opening" then return end
+		vr.windowTimer = nil
+		vr.phase = "needwindow"
+		if retry or not StaticPopup_Show("HEMLOCK_OPENPOISONS", self:L("vr_openask")) then
+			self:ReportVendorRun()
 		end
 	end, 3)
+	self:WithPoisonsWindow(function()
+		if self.vendorRun ~= vr or vr.phase ~= "opening" then return end
+		if vr.windowTimer then self:CancelTimer(vr.windowTimer, true); vr.windowTimer = nil end
+		self:AskNextCraft()
+	end)
 end
 
 function Hemlock:AskNextCraft()
@@ -604,10 +643,10 @@ function Hemlock:AskNextCraftBody()
 			self:ReportVendorRun()
 			return
 		end
-		local recipe = self:RefreshRecipe(entry.name) or entry.recipe
+		local recipe = self:ReadRecipeLive(entry.name)
 		if not recipe then
 			-- Would otherwise error on recipe.makes and take the chain down silently.
-			self:VRLog("AskNext[%d]: NO RECIPE for %s - skipping", vr.index, tostring(entry.name))
+			self:Print(self:L("vr_unreadable", entry.name))
 		else
 			local have = self:GetPoisonsInInventory(entry.name)
 			local toMake = math.max(math.ceil(((entry.wanted or 0) - have) / recipe.makes), 0)
@@ -629,7 +668,7 @@ function Hemlock:AskNextCraftBody()
 				-- A popup that opens while you are looking at the vendor's wares is easy to
 				-- miss, and the run waits on it, so make a noise about it.
 				pcall(PlaySound, SOUNDKIT and SOUNDKIT.READY_CHECK)
-				StaticPopup_Show("HEMLOCK_CRAFT", self:L("vr_craftask", toMake .. "x " .. rankName))
+				if not StaticPopup_Show("HEMLOCK_CRAFT", self:L("vr_craftask", toMake .. "x " .. rankName)) then self:ReportVendorRun() end
 				return
 			end
 			self:VRLog("AskNext[%d]: nothing to make, moving on", vr.index)
@@ -641,34 +680,59 @@ end
 -- any part of it, or CraftRecipe goes back to silently making nothing.
 function Hemlock:DoPendingCraft()
 	local vr = self.vendorRun
-	if not (vr and vr.pending) then
+	if not (vr and vr.phase == "asking" and vr.pending) then
 		self:VRLog("DoPendingCraft: nothing pending")
 		return
 	end
 	local pend = vr.pending
+	local live = self:ReadRecipeLive(pend.name)
+	if not live or live.id ~= pend.recipe.id then
+		self:Print(self:L("vr_unreadable", pend.name))
+		self:ReportVendorRun()
+		return
+	end
+	local can = self:CraftableNow(vr.plan[vr.index], live)
+	if can < pend.toMake then
+		vr.retry = true
+		self:AskNextCraft()
+		return
+	end
+	pend.before = self:GetPoisonsInInventory(pend.name)
 	vr.pending = nil
 	vr.phase = "crafting"
 	-- expected and the reagent snapshot are only used to work out afterwards what really
 	-- happened: whether the poison arrived late, or never got made at all.
 	local reagentsBefore = {}
 	for _, r in ipairs(pend.recipe.reagents) do reagentsBefore[r.id] = GetItemCount(r.id) end
-	vr.crafting = { name = pend.name, before = pend.before, expected = pend.toMake,
+	vr.crafting = { name = pend.name, before = pend.before, expected = pend.toMake * pend.recipe.makes,
 	                recipe = pend.recipe, reagentsBefore = reagentsBefore }
 	vr.waited, vr.sawCast, vr.settled = 0, false, 0
 	-- Re-armed per craft rather than per run, so a long queue cannot trip the leash and
 	-- report a run finished while it is still casting.
 	if vr.craftGuard then self:CancelTimer(vr.craftGuard, true) end
-	vr.craftGuard = self:ScheduleTimer(function() Hemlock:ReportVendorRun() end, CRAFT_TIMEOUT)
+	vr.craftGuard = self:ScheduleTimer(function() if self.vendorRun == vr then self:ReportVendorRun() end end, CRAFT_TIMEOUT)
 	if C_TradeSkillUI.OpenRecipe then pcall(C_TradeSkillUI.OpenRecipe, pend.recipe.id) end
 	local craftOk, craftErr = pcall(C_TradeSkillUI.CraftRecipe, pend.recipe.id, pend.toMake)
+	if not craftOk or craftErr == false then
+		self:Print(self:L("craft_failed", pend.name))
+		self:ReportVendorRun()
+		return
+	end
 	self:VRLog("CraftRecipe(%s, %d) ok=%s err=%s windowready=%s",
 		tostring(pend.recipe.id), pend.toMake, tostring(craftOk), tostring(craftErr),
 		tostring(PoisonsWindowReady()))
-	self:ScheduleTimer(function() Hemlock:WaitForCraft() end, CRAFT_POLL)
+	self:ScheduleCraftPoll(vr)
 end
 
 -- One poison at a time: a second CraftRecipe while the first is still casting would cut it
 -- short, which would quietly skip every poison but the first.
+function Hemlock:ScheduleCraftPoll(vr)
+	local craft = vr.crafting
+	self:ScheduleTimer(function()
+		if self.vendorRun == vr and vr.crafting == craft then self:WaitForCraft() end
+	end, CRAFT_POLL)
+end
+
 function Hemlock:WaitForCraft()
 	local ok, err = pcall(function() Hemlock:WaitForCraftBody() end)
 	if not ok then
@@ -692,7 +756,7 @@ function Hemlock:WaitForCraftBody()
 	if casting then vr.sawCast, vr.settled = true, 0 end
 	-- Keep waiting while it casts, and briefly before the cast appears at all.
 	if (casting or (not vr.sawCast and vr.waited < CRAFT_SETTLE)) and vr.waited < CRAFT_TIMEOUT then
-		self:ScheduleTimer(function() Hemlock:WaitForCraft() end, CRAFT_POLL)
+		self:ScheduleCraftPoll(vr)
 		return
 	end
 	local c = vr.crafting
@@ -707,7 +771,7 @@ function Hemlock:WaitForCraftBody()
 			vr.settled = (vr.settled or 0) + CRAFT_POLL
 			self:VRLog("  settling %s: now=%s want=%s waited=%.1f",
 				tostring(c.name), tostring(now), tostring(c.before + (c.expected or 1)), vr.settled)
-			self:ScheduleTimer(function() Hemlock:WaitForCraft() end, CRAFT_POLL)
+			self:ScheduleCraftPoll(vr)
 			return
 		end
 		local made = now - c.before
@@ -759,7 +823,7 @@ function Hemlock:ReportVendorRun()
 	-- artefact that per-craft measuring turned out to be. The per-craft numbers stay in the
 	-- trace, where their disagreeing with this is itself worth seeing.
 	local done = {}
-	if (vr.spent or 0) > 0 then tinsert(done, Copper(vr.spent)) end
+	if (vr.spent or 0) > 0 then tinsert(done, self:L("estimated", Copper(vr.spent))) end
 	for _, entry in ipairs(vr.plan or {}) do
 		local made = self:GetPoisonsInInventory(entry.name) - (entry.have or 0)
 		self:VRLog("  tally %s: planstart=%s now=%s made=%s", tostring(entry.name),
@@ -769,6 +833,7 @@ function Hemlock:ReportVendorRun()
 	if #done > 0 then
 		self:Print(self:L("vr_done", table.concat(done, ", ")))
 	end
+	if vr.poison and #vr.missing == 0 then self:PrintMessage(self:L("pleasepress", vr.poison)) end
 	if #vr.missing > 0 then
 		local short = {}
 		for _, m in ipairs(vr.missing) do tinsert(short, m.count .. "x " .. m.name) end
@@ -794,14 +859,19 @@ function Hemlock:StartCraftOnly()
 		self:Print(self:L("vr_inprogress"))
 		return
 	end
+	self.manualRequest = nil
 	self:VRTraceReset("craft only")
 	local plan, need, unknown, notLearned = self:BuildVendorPlan()
 	self:VRLog("craftonly plan=%d unknown=%d notlearned=%d", #plan, #unknown, #notLearned)
 	self:VRLogWindow("craftonly")
 	for _, name in ipairs(notLearned) do
-		self:PrintMessage(self:L("poison_not_learned", name))
+		self:Print(self:L("poison_not_learned", name))
+	end
+	if #unknown > 0 then
+		self:Print(self:L(PoisonsWindowReady() and "vr_unreadable" or "vr_needwindow", table.concat(unknown, ", ")))
 	end
 	if #plan == 0 then
+		if #unknown > 0 or #notLearned > 0 then return end
 		self:Print(self:L("vr_nothing"))
 		return
 	end
@@ -824,8 +894,14 @@ end
 -- run never needs to open it.
 function Hemlock:CraftNowTest()
 	self:VRTraceReset("craftnow test")
-	local plan = self:BuildVendorPlan()
+	if self.vendorRun then self:Print(self:L("vr_inprogress")); return end
+	local plan, _, unknown, notLearned = self:BuildVendorPlan()
+	for _, name in ipairs(notLearned) do self:Print(self:L("poison_not_learned", name)) end
+	if #unknown > 0 then
+		self:Print(self:L(PoisonsWindowReady() and "vr_unreadable" or "vr_needwindow", table.concat(unknown, ", ")))
+	end
 	if #plan == 0 then
+		if #unknown > 0 or #notLearned > 0 then return end
 		self:Print(self:L("vr_nothing"))
 		return
 	end

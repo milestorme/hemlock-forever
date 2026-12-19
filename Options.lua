@@ -59,7 +59,7 @@ frame:SetScript("OnShow", function(frame)
 		return check
 	end
 
-	smartPoisonCount = newCheckbox(
+	local smartPoisonCount = newCheckbox(
 		"SmartPoisonCount",
 		Hemlock:L("option_smartPoisonCount"),
 		Hemlock:L("option_smartPoisonCount_desc"),
@@ -67,7 +67,7 @@ frame:SetScript("OnShow", function(frame)
 	smartPoisonCount:SetChecked(Hemlock.db.profile.options.smartPoisonCount)
 	smartPoisonCount:SetPoint("TOPLEFT", description, "BOTTOMLEFT", -2, -16)
 
-	chatMessages = newCheckbox(
+	local chatMessages = newCheckbox(
 		"ChatMessages",
 		Hemlock:L("option_chatMessages"),
 		Hemlock:L("option_chatMessages_desc"),
@@ -75,7 +75,7 @@ frame:SetScript("OnShow", function(frame)
 	chatMessages:SetChecked(Hemlock.db.profile.options.chatMessages)
 	chatMessages:SetPoint("TOPLEFT", smartPoisonCount, "BOTTOMLEFT", 0, -8)
 
-	alternativeWoundPoisonIcon = newCheckbox(
+	local alternativeWoundPoisonIcon = newCheckbox(
 		"AlternativeWoundPoisonIcon",
 		Hemlock:L("option_alternativeWoundPoisonIcon"),
 		Hemlock:L("option_alternativeWoundPoisonIcon_desc"),
@@ -83,7 +83,7 @@ frame:SetScript("OnShow", function(frame)
 	alternativeWoundPoisonIcon:SetChecked(Hemlock.db.profile.options.alternativeWoundPoisonIcon)
 	alternativeWoundPoisonIcon:SetPoint("TOPLEFT", chatMessages, "BOTTOMLEFT", 0, -8)
 
-	alternativeCripplingPoisonIcon = newCheckbox(
+	local alternativeCripplingPoisonIcon = newCheckbox(
 		"AlternativeCripplingPoisonIcon",
 		Hemlock:L("option_alternativeCripplingPoisonIcon"),
 		Hemlock:L("option_alternativeCripplingPoisonIcon_desc"),
@@ -91,7 +91,7 @@ frame:SetScript("OnShow", function(frame)
 	alternativeCripplingPoisonIcon:SetChecked(Hemlock.db.profile.options.alternativeCripplingPoisonIcon)
 	alternativeCripplingPoisonIcon:SetPoint("TOPLEFT", alternativeWoundPoisonIcon, "BOTTOMLEFT", 0, -8)
 
-	buyConfirmation = newCheckbox(
+	local buyConfirmation = newCheckbox(
 		"BuyConfirmation",
 		Hemlock:L("option_buyConfirmation"),
 		Hemlock:L("option_buyConfirmation_desc"),
@@ -99,7 +99,7 @@ frame:SetScript("OnShow", function(frame)
 	buyConfirmation:SetChecked(Hemlock.db.profile.options.buyConfirmation)
 	buyConfirmation:SetPoint("TOPLEFT", alternativeCripplingPoisonIcon, "BOTTOMLEFT", 0, -8)
 
-	ignoreLowerRankPoisons = newCheckbox(
+	local ignoreLowerRankPoisons = newCheckbox(
 		"IgnoreLowerRankPoisons",
 		Hemlock:L("option_ignoreLowerRankPoisons"),
 		Hemlock:L("option_ignoreLowerRankPoisons_desc"),
@@ -110,7 +110,7 @@ frame:SetScript("OnShow", function(frame)
 	-- The vendor run is one three-state setting ("off" / "buy" / "make") shown as two
 	-- checkboxes, so the nonsense combination - make without buy - cannot be ticked.
 	-- Blizzard's dropdown templates are unreliable on this client; two checkboxes are not.
-	vendorRunBuy = newCheckbox(
+	local vendorRunBuy = newCheckbox(
 		"VendorRunBuy",
 		Hemlock:L("option_vendorRunBuy"),
 		Hemlock:L("option_vendorRunBuy_desc"),
@@ -129,7 +129,7 @@ frame:SetScript("OnShow", function(frame)
 	vendorRunBuy:SetChecked((Hemlock.db.profile.options.vendorRun or "off") ~= "off")
 	vendorRunBuy:SetPoint("TOPLEFT", ignoreLowerRankPoisons, "BOTTOMLEFT", 0, -8)
 
-	vendorRunMake = newCheckbox(
+	local vendorRunMake = newCheckbox(
 		"VendorRunMake",
 		Hemlock:L("option_vendorRunMake"),
 		Hemlock:L("option_vendorRunMake_desc"),
@@ -155,5 +155,5 @@ frame:SetScript("OnShow", function(frame)
 	reset.tooltipText = Hemlock:L("option_reset_tooltip_title")
 	reset.newbieText = Hemlock:L("option_reset_tooltip_desc")
 
-	frame:SetScript("OnShow", nil)
+	frame:SetScript("OnShow", function() Hemlock:RefreshOptions(true) end)
 end)
